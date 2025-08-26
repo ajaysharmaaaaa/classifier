@@ -18,7 +18,107 @@ interface ClassificationRequest {
   questionText: string;
   options: any;
   topics: Topic[];
-  geminiApiKey: string;
+}
+
+// Move API keys to Edge Function for centralized management
+const geminiApiKeys = [
+  'AIzaSyBGs6lGKZbq9WhuqYH2O9rh6QHWARQMPOQ',
+  'AIzaSyAAk-o1ZQIxHos0ixXdm59qt8jOOEsc_0M',
+  'AIzaSyBZcxKcFkMLUBXtYRp5UHoXwGB5mQ1MJVI',
+  'AIzaSyDc60zrn69_ofEXMdU4gCOT5QUphrPgiBM',
+  'AIzaSyAmh6oy770fHumwmpE7_tyT1cjwiV4jtcA',
+  'AIzaSyAIb8_yMe4eBJi0zM-ltIr36VpbIYBrduE',
+  'AIzaSyDtYCBEUhsJQoOYtT8AUOHGlicNYyyvdZw',
+  'AIzaSyD4C7drU0i3yg9vCx_UyN1kgYaNWnV3K4E',
+  'AIzaSyCLaG3KK6BpziM1Uj57Ja9GfnOnqi1o4s8',
+  'AIzaSyBHBIe0n4-7tCjfPsRVgNYgUQOznFHfMHw'
+];
+
+let currentKeyIndex = 0;
+
+function getNextApiKey(): string {
+  const key = geminiApiKeys[currentKeyIndex];
+  currentKeyIndex = (currentKeyIndex + 1) % geminiApiKeys.length;
+  return key;
+}
+
+async function callGeminiAPI(prompt: string, apiKey: string): Promise<any> {
+  const GEMINI_API_URL = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent'
+
+  const response = await fetch(`${GEMINI_API_URL}?key=${apiKey}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      contents: [{
+        parts: [{
+          text: prompt
+        }]
+      }]
+    })
+  })
+
+  if (!response.ok) {
+    throw new Error(`Gemini API error: ${response.status}`)
+  }
+
+  return await response.json()
+}
+
+async function classifyWithRetry(prompt: string, topics: Topic[]): Promise<any> {
+  let lastError: Error | null = null;
+  const maxRetries = geminiApiKeys.length;
+  
+  for (let attempt = 0; attempt < maxRetries; attempt++) {
+    const apiKey = getNextApiKey();
+    
+    try {
+      console.log(`Attempting classification with API key ${attempt + 1}/${maxRetries}`);
+      const data = await callGeminiAPI(prompt, apiKey);
+      console.log(`Successfully classified with API key ${attempt + 1}`);
+      
+      const geminiResponse = data.candidates[0]?.content?.parts[0]?.text || ''
+      
+      // Extract JSON from response
+      const jsonMatch = geminiResponse.match(/\{[\s\S]*\}/)
+      if (!jsonMatch) {
+        throw new Error('No valid JSON response from Gemini')
+      }
+      
+      const result = JSON.parse(jsonMatch[0])
+      
+      // Find the topic ID by name
+      const matchingTopic = topics.find(t => t.name === result.topicName)
+      if (!matchingTopic) {
+        // Fallback to first topic with low confidence
+        return {
+          topicId: topics[0]?.id || '',
+          confidence: 0.3,
+          reasoning: `Topic "${result.topicName}" not found, using fallback`
+        }
+      }
+      
+      return {
+        topicId: matchingTopic.id,
+        confidence: result.confidence || 0.8,
+        reasoning: result.reasoning || 'AI classification'
+      }
+      
+    } catch (error) {
+      console.warn(`API key ${attempt + 1} failed:`, error.message);
+      lastError = error;
+      
+      // If it's a rate limit error (429), wait before trying next key
+      if (error.message.includes('429')) {
+        console.log(`Rate limit hit, waiting before trying next key...`);
+        await new Promise(resolve => setTimeout(resolve, 5000));
+      }
+    }
+  }
+  
+  // If all keys failed, throw the last error
+  throw new Error(`All ${maxRetries} API keys exhausted. Last error: ${lastError?.message || 'Unknown error'}`);
 }
 
 serve(async (req) => {
@@ -27,9 +127,7 @@ serve(async (req) => {
   }
 
   try {
-    const { questionText, options, topics, geminiApiKey }: ClassificationRequest = await req.json()
-
-    const GEMINI_API_URL = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent'
+    const { questionText, options, topics }: ClassificationRequest = await req.json()
 
     // Group topics by subject for better organization
     const topicsBySubject = topics.reduce((acc, topic) => {
@@ -92,57 +190,10 @@ Respond in the following JSON format:
 
 Only respond with valid JSON. Choose the most appropriate topic from the hierarchical list provided.`
 
-    const response = await fetch(`${GEMINI_API_URL}?key=${geminiApiKey}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        contents: [{
-          parts: [{
-            text: prompt
-          }]
-        }]
-      })
-    })
-
-    if (!response.ok) {
-      throw new Error(`Gemini API error: ${response.status}`)
-    }
-
-    const data = await response.json()
-    const geminiResponse = data.candidates[0]?.content?.parts[0]?.text || ''
-    
-    // Extract JSON from response
-    const jsonMatch = geminiResponse.match(/\{[\s\S]*\}/)
-    if (!jsonMatch) {
-      throw new Error('No valid JSON response from Gemini')
-    }
-    
-    const result = JSON.parse(jsonMatch[0])
-    
-    // Find the topic ID by name
-    const matchingTopic = topics.find(t => t.name === result.topicName)
-    if (!matchingTopic) {
-      // Fallback to first topic with low confidence
-      return new Response(
-        JSON.stringify({
-          topicId: topics[0]?.id || '',
-          confidence: 0.3,
-          reasoning: `Topic "${result.topicName}" not found, using fallback`
-        }),
-        {
-          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-        }
-      )
-    }
+    const result = await classifyWithRetry(prompt, topics);
     
     return new Response(
-      JSON.stringify({
-        topicId: matchingTopic.id,
-        confidence: result.confidence || 0.8,
-        reasoning: result.reasoning || 'AI classification'
-      }),
+      JSON.stringify(result),
       {
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       }
